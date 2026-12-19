@@ -12,14 +12,17 @@ class TestDatabaseAndBot(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.db_path = Path(self.temp_dir.name) / "test.db"
         self.db = Database(self.db_path)
+        self.guild_a = 111111
+        self.guild_b = 222222
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
-    def _seed_questions(self, count: int) -> None:
+    def _seed_questions(self, guild_id: int, count: int) -> None:
         for idx in range(1, count + 1):
             self.db.add_question(
-                question_text=f"Question {idx}?",
+                guild_id=guild_id,
+                question_text=f"Guild {guild_id} Question {idx}?",
                 choice_a=f"A{idx}",
                 choice_b=f"B{idx}",
                 choice_c=f"C{idx}",
@@ -29,38 +32,98 @@ class TestDatabaseAndBot(unittest.TestCase):
                 created_by=845720492648300544,
             )
 
-    def test_xp_add_remove_and_persistence(self) -> None:
-        prev, new = self.db.adjust_xp(101, 15)
+    def test_xp_add_remove_and_persistence_per_guild(self) -> None:
+        prev, new = self.db.adjust_xp(self.guild_a, 101, 15)
         self.assertEqual((prev, new), (0, 15))
 
-        prev, new = self.db.adjust_xp(101, -5)
+        # Other guild remains isolated
+        self.assertEqual(self.db.get_user_xp(self.guild_b, 101), 0)
+
+        prev, new = self.db.adjust_xp(self.guild_a, 101, -5)
         self.assertEqual((prev, new), (15, 10))
 
-        prev, new = self.db.adjust_xp(101, -50)
+        prev, new = self.db.adjust_xp(self.guild_a, 101, -50)
         self.assertEqual((prev, new), (10, 0))
 
         reopened = Database(self.db_path)
-        self.assertEqual(reopened.get_user_xp(101), 0)
+        self.assertEqual(reopened.get_user_xp(self.guild_a, 101), 0)
 
-    def test_question_numbering_and_getquestion_does_not_count(self) -> None:
-        self._seed_questions(2)
-        self.assertEqual(self.db.get_question_status(), (0, 2))
+    def test_question_isolation_and_getquestion_does_not_count(self) -> None:
+        self._seed_questions(self.guild_a, 2)
+        self._seed_questions(self.guild_b, 1)
+        self.assertEqual(self.db.get_question_status(self.guild_a), (0, 2))
+        self.assertEqual(self.db.get_question_status(self.guild_b), (0, 1))
 
-        q1 = self.db.get_question_by_number(1)
-        self.assertIsNotNone(q1)
+        q1 = self.db.get_question_by_number(self.guild_a, 1)
         assert q1 is not None
-        self.assertEqual(q1.question_text, "Question 1?")
-        self.assertEqual(self.db.get_question_status(), (0, 2))
+        self.assertEqual(q1.question_text, f"Guild {self.guild_a} Question 1?")
+        self.assertEqual(self.db.get_question_status(self.guild_a), (0, 2))
 
-        post = self.db.create_next_qotd(channel_id=999, posted_by=845720492648300544)
-        self.assertIsNotNone(post)
+        post, err = self.db.create_qotd(
+            guild_id=self.guild_a, channel_id=999, posted_by=845720492648300544
+        )
+        self.assertIsNone(err)
         assert post is not None
         self.assertEqual(post.question_number, 1)
-        self.assertEqual(self.db.get_question_status(), (1, 2))
+        self.assertEqual(self.db.get_question_status(self.guild_a), (1, 2))
+        self.assertEqual(self.db.get_question_status(self.guild_b), (0, 1))
+
+    def test_qotd_skip_to_question_number_and_revert(self) -> None:
+        self._seed_questions(self.guild_a, 5)
+
+        # Skip straight to question 3
+        post3, err = self.db.create_qotd(
+            guild_id=self.guild_a,
+            channel_id=999,
+            posted_by=845720492648300544,
+            target_question_number=3,
+        )
+        self.assertIsNone(err)
+        assert post3 is not None
+        self.assertEqual(post3.question_number, 3)
+        self.assertEqual(self.db.get_question_status(self.guild_a), (3, 5))
+
+        # Cannot re-post question 3
+        dup_post, dup_err = self.db.create_qotd(
+            guild_id=self.guild_a,
+            channel_id=999,
+            posted_by=845720492648300544,
+            target_question_number=3,
+        )
+        self.assertIsNone(dup_post)
+        self.assertIn("already been posted", dup_err or "")
+
+        # Next automatic /qotd posts question 4
+        post4, err4 = self.db.create_qotd(
+            guild_id=self.guild_a,
+            channel_id=999,
+            posted_by=845720492648300544,
+        )
+        self.assertIsNone(err4)
+        assert post4 is not None
+        self.assertEqual(post4.question_number, 4)
+
+        # Revert post4 restores previous_question_num = 3
+        self.db.delete_qotd_post_and_revert(post4.id, post4.previous_question_num)
+        self.assertEqual(self.db.get_question_status(self.guild_a), (3, 5))
+
+        # Skipping back to unposted question 2 works too
+        post2, err2 = self.db.create_qotd(
+            guild_id=self.guild_a,
+            channel_id=999,
+            posted_by=845720492648300544,
+            target_question_number=2,
+        )
+        self.assertIsNone(err2)
+        assert post2 is not None
+        self.assertEqual(post2.question_number, 2)
+        self.assertEqual(self.db.get_question_status(self.guild_a), (3, 5))
 
     def test_qotd_answering_lock_and_xp(self) -> None:
-        self._seed_questions(2)
-        post1 = self.db.create_next_qotd(channel_id=999, posted_by=845720492648300544)
+        self._seed_questions(self.guild_a, 2)
+        post1, _ = self.db.create_qotd(
+            guild_id=self.guild_a, channel_id=999, posted_by=845720492648300544
+        )
         assert post1 is not None
 
         res_correct = self.db.record_qotd_answer(
@@ -93,9 +156,11 @@ class TestDatabaseAndBot(unittest.TestCase):
         self.assertEqual(res_wrong.total_xp, 3)
 
     def test_consecutive_seven_qotd_streak_bonus(self) -> None:
-        self._seed_questions(15)
+        self._seed_questions(self.guild_a, 15)
         posts = [
-            self.db.create_next_qotd(channel_id=999, posted_by=845720492648300544)
+            self.db.create_qotd(
+                guild_id=self.guild_a, channel_id=999, posted_by=845720492648300544
+            )[0]
             for _ in range(15)
         ]
 
@@ -128,23 +193,29 @@ class TestDatabaseAndBot(unittest.TestCase):
         assert res11 is not None
         self.assertEqual(res11.streak_bonus_xp, 20)
 
-    def test_leaderboard_top_10_and_outside_top_10(self) -> None:
+    def test_leaderboard_top_10_and_outside_top_10_per_guild(self) -> None:
         for uid in range(1, 13):
-            self.db.adjust_xp(uid, uid * 10)
+            self.db.adjust_xp(self.guild_a, uid, uid * 10)
+        self.db.adjust_xp(self.guild_b, 999, 500)
 
-        # User 12 is rank 1 (in top 10)
-        snap_top = self.db.get_leaderboard(requester_id=12, limit=10)
+        # User 12 is rank 1 (in top 10) in guild_a
+        snap_top = self.db.get_leaderboard(guild_id=self.guild_a, requester_id=12, limit=10)
         self.assertEqual(len(snap_top.top_entries), 10)
         self.assertEqual(snap_top.top_entries[0].user_id, 12)
         self.assertIsNone(snap_top.requester_entry)
 
-        # User 1 is rank 12 (outside top 10)
-        snap_outside = self.db.get_leaderboard(requester_id=1, limit=10)
+        # User 1 is rank 12 (outside top 10) in guild_a
+        snap_outside = self.db.get_leaderboard(guild_id=self.guild_a, requester_id=1, limit=10)
         self.assertEqual(len(snap_outside.top_entries), 10)
         self.assertIsNotNone(snap_outside.requester_entry)
         assert snap_outside.requester_entry is not None
         self.assertEqual(snap_outside.requester_entry.rank, 12)
         self.assertEqual(snap_outside.requester_entry.xp, 10)
+
+        # Guild B is separate
+        snap_b = self.db.get_leaderboard(guild_id=self.guild_b, requester_id=999, limit=10)
+        self.assertEqual(len(snap_b.top_entries), 1)
+        self.assertEqual(snap_b.top_entries[0].user_id, 999)
 
     def test_admin_permission_helper(self) -> None:
         allowed_user = SimpleNamespace(
@@ -165,13 +236,41 @@ class TestDatabaseAndBot(unittest.TestCase):
         )
         self.assertFalse(bot.has_admin_permission(denied_user))  # type: ignore[arg-type]
 
-    def test_qotd_embed_format(self) -> None:
-        self._seed_questions(1)
-        q = self.db.get_question_by_number(1)
-        assert q is not None
-        embed = bot._build_qotd_embed(1, "December 19, 2026", q)
-        assert embed.description is not None
-        self.assertTrue(embed.description.startswith("# QOTD #1\n> December 19, 2026\n\nQuestion 1?"))
+    def test_qotd_embed_format_without_and_with_image(self) -> None:
+        self._seed_questions(self.guild_a, 1)
+        q_no_img = self.db.get_question_by_number(self.guild_a, 1)
+        assert q_no_img is not None
+        embeds_no_img = bot._build_qotd_embeds(1, "December 19, 2026", q_no_img)
+        self.assertEqual(len(embeds_no_img), 1)
+        assert embeds_no_img[0].description is not None
+        self.assertTrue(
+            embeds_no_img[0].description.startswith(
+                f"# QOTD #1\n> December 19, 2026\n\nGuild {self.guild_a} Question 1?"
+            )
+        )
+
+        # With an image file, image embed appears before question embed
+        img_file = Path(self.temp_dir.name) / "sample.png"
+        img_file.write_bytes(b"pngbytes")
+        q_with_img = self.db.add_question(
+            guild_id=self.guild_a,
+            question_text="Image Question?",
+            choice_a="A",
+            choice_b="B",
+            choice_c="C",
+            choice_d="D",
+            correct_choice="A",
+            explanation="Exp",
+            created_by=845720492648300544,
+            image_path=str(img_file),
+            image_filename="sample.png",
+        )
+        embeds_with_img = bot._build_qotd_embeds(2, "December 19, 2026", q_with_img)
+        self.assertEqual(len(embeds_with_img), 2)
+        self.assertEqual(embeds_with_img[0].description, "# QOTD #2\n> December 19, 2026")
+        self.assertEqual(embeds_with_img[0].image.url, "attachment://sample.png")
+        assert embeds_with_img[1].description is not None
+        self.assertTrue(embeds_with_img[1].description.startswith("Image Question?"))
 
 
 if __name__ == "__main__":

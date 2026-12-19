@@ -28,9 +28,10 @@ def format_display_date(dt: datetime) -> str:
 
 @dataclass(frozen=True)
 class Question:
-    """Represents a stored QOTD question."""
+    """Represents a stored QOTD question for a specific server."""
 
     id: int
+    guild_id: int
     question_number: int
     question_text: str
     choice_a: str
@@ -60,7 +61,9 @@ class QotdPost:
     """Represents a posted Question of the Day instance."""
 
     id: int
+    guild_id: int
     question_number: int
+    previous_question_num: int
     channel_id: int
     message_id: Optional[int]
     posted_by: int
@@ -103,7 +106,7 @@ class LeaderboardSnapshot:
 
 
 class Database:
-    """Persistent SQLite storage for QOTD questions, responses, XP, and bot state."""
+    """Persistent SQLite storage for per-server QOTD questions, responses, XP, and state."""
 
     def __init__(self, db_path: str | Path = "data/bot.db") -> None:
         self.db_path = Path(db_path)
@@ -119,17 +122,37 @@ class Database:
 
     def _init_schema(self) -> None:
         with closing(self._connect()) as conn:
+            # If an older single-guild schema exists with empty tables, reset cleanly to multi-guild.
+            existing_cols = [
+                row["name"] for row in conn.execute("PRAGMA table_info(questions);").fetchall()
+            ]
+            if existing_cols and "guild_id" not in existing_cols:
+                conn.executescript(
+                    """
+                    PRAGMA foreign_keys = OFF;
+                    DROP TABLE IF EXISTS qotd_responses;
+                    DROP TABLE IF EXISTS qotd_posts;
+                    DROP TABLE IF EXISTS questions;
+                    DROP TABLE IF EXISTS users;
+                    DROP TABLE IF EXISTS bot_state;
+                    PRAGMA foreign_keys = ON;
+                    """
+                )
+
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS users (
-                    user_id INTEGER PRIMARY KEY,
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
                     xp INTEGER NOT NULL DEFAULT 0,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (guild_id, user_id)
                 );
 
                 CREATE TABLE IF NOT EXISTS questions (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    question_number INTEGER NOT NULL UNIQUE,
+                    guild_id INTEGER NOT NULL,
+                    question_number INTEGER NOT NULL,
                     question_text TEXT NOT NULL,
                     choice_a TEXT NOT NULL,
                     choice_b TEXT NOT NULL,
@@ -140,22 +163,26 @@ class Database:
                     image_path TEXT,
                     image_filename TEXT,
                     created_by INTEGER NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    UNIQUE(guild_id, question_number)
                 );
 
                 CREATE TABLE IF NOT EXISTS qotd_posts (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    question_number INTEGER NOT NULL UNIQUE,
+                    guild_id INTEGER NOT NULL,
+                    question_number INTEGER NOT NULL,
                     channel_id INTEGER NOT NULL,
                     message_id INTEGER,
                     posted_by INTEGER NOT NULL,
                     posted_at TEXT NOT NULL,
-                    FOREIGN KEY (question_number) REFERENCES questions(question_number)
+                    UNIQUE(guild_id, question_number),
+                    FOREIGN KEY (guild_id, question_number) REFERENCES questions(guild_id, question_number)
                 );
 
                 CREATE TABLE IF NOT EXISTS qotd_responses (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     qotd_id INTEGER NOT NULL,
+                    guild_id INTEGER NOT NULL,
                     user_id INTEGER NOT NULL,
                     selected_choice TEXT NOT NULL CHECK(selected_choice IN ('A', 'B', 'C', 'D')),
                     is_correct INTEGER NOT NULL,
@@ -166,26 +193,18 @@ class Database:
                     FOREIGN KEY (qotd_id) REFERENCES qotd_posts(id)
                 );
 
-                CREATE TABLE IF NOT EXISTS bot_state (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
+                CREATE TABLE IF NOT EXISTS guild_state (
+                    guild_id INTEGER PRIMARY KEY,
+                    current_question_num INTEGER NOT NULL DEFAULT 0
                 );
                 """
             )
-            conn.execute("BEGIN IMMEDIATE;")
-            try:
-                conn.execute(
-                    "INSERT OR IGNORE INTO bot_state (key, value) VALUES ('current_question_num', '0');"
-                )
-                conn.execute("COMMIT;")
-            except Exception:
-                conn.execute("ROLLBACK;")
-                raise
 
     @staticmethod
     def _row_to_question(row: sqlite3.Row) -> Question:
         return Question(
             id=int(row["id"]),
+            guild_id=int(row["guild_id"]),
             question_number=int(row["question_number"]),
             question_text=str(row["question_text"]),
             choice_a=str(row["choice_a"]),
@@ -201,44 +220,59 @@ class Database:
         )
 
     @staticmethod
-    def _add_xp_in_tx(conn: sqlite3.Connection, user_id: int, delta: int, timestamp: str) -> int:
-        row = conn.execute("SELECT xp FROM users WHERE user_id = ?;", (user_id,)).fetchone()
+    def _add_xp_in_tx(
+        conn: sqlite3.Connection, guild_id: int, user_id: int, delta: int, timestamp: str
+    ) -> int:
+        row = conn.execute(
+            "SELECT xp FROM users WHERE guild_id = ? AND user_id = ?;", (guild_id, user_id)
+        ).fetchone()
         current_xp = int(row["xp"]) if row is not None else 0
         new_xp = max(0, current_xp + delta)
         conn.execute(
             """
-            INSERT INTO users (user_id, xp, updated_at)
-            VALUES (?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET xp = excluded.xp, updated_at = excluded.updated_at;
+            INSERT INTO users (guild_id, user_id, xp, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                xp = excluded.xp,
+                updated_at = excluded.updated_at;
             """,
-            (user_id, new_xp, timestamp),
+            (guild_id, user_id, new_xp, timestamp),
         )
         return new_xp
 
-    def adjust_xp(self, user_id: int, delta: int, now: Optional[datetime] = None) -> tuple[int, int]:
-        """Add or subtract XP for a user (clamped at 0). Returns (previous_xp, new_xp)."""
+    def adjust_xp(
+        self, guild_id: int, user_id: int, delta: int, now: Optional[datetime] = None
+    ) -> tuple[int, int]:
+        """Add or subtract XP for a user in a server (clamped at 0). Returns (previous_xp, new_xp)."""
         ts = (now or local_now()).isoformat()
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                row = conn.execute("SELECT xp FROM users WHERE user_id = ?;", (user_id,)).fetchone()
+                row = conn.execute(
+                    "SELECT xp FROM users WHERE guild_id = ? AND user_id = ?;",
+                    (guild_id, user_id),
+                ).fetchone()
                 prev_xp = int(row["xp"]) if row is not None else 0
-                new_xp = self._add_xp_in_tx(conn, user_id, delta, ts)
+                new_xp = self._add_xp_in_tx(conn, guild_id, user_id, delta, ts)
                 conn.execute("COMMIT;")
                 return prev_xp, new_xp
             except Exception:
                 conn.execute("ROLLBACK;")
                 raise
 
-    def get_user_xp(self, user_id: int) -> int:
-        """Return a user's current XP (0 if not yet in database)."""
+    def get_user_xp(self, guild_id: int, user_id: int) -> int:
+        """Return a user's current XP in a server (0 if not yet in database)."""
         with closing(self._connect()) as conn:
-            row = conn.execute("SELECT xp FROM users WHERE user_id = ?;", (user_id,)).fetchone()
+            row = conn.execute(
+                "SELECT xp FROM users WHERE guild_id = ? AND user_id = ?;",
+                (guild_id, user_id),
+            ).fetchone()
             return int(row["xp"]) if row is not None else 0
 
     def add_question(
         self,
         *,
+        guild_id: int,
         question_text: str,
         choice_a: str,
         choice_b: str,
@@ -251,7 +285,7 @@ class Database:
         image_filename: Optional[str] = None,
         now: Optional[datetime] = None,
     ) -> Question:
-        """Insert a new question with the next sequential question_number."""
+        """Insert a new question for the given server with the next sequential question_number."""
         normalized_choice = correct_choice.strip().upper()
         if normalized_choice not in VALID_CHOICES:
             raise ValueError(f"Invalid correct_choice: {correct_choice!r}")
@@ -261,20 +295,22 @@ class Database:
             conn.execute("BEGIN IMMEDIATE;")
             try:
                 row = conn.execute(
-                    "SELECT COALESCE(MAX(question_number), 0) AS max_num FROM questions;"
+                    "SELECT COALESCE(MAX(question_number), 0) AS max_num FROM questions WHERE guild_id = ?;",
+                    (guild_id,),
                 ).fetchone()
                 next_num = int(row["max_num"]) + 1
                 cursor = conn.execute(
                     """
                     INSERT INTO questions (
-                        question_number, question_text,
+                        guild_id, question_number, question_text,
                         choice_a, choice_b, choice_c, choice_d,
                         correct_choice, explanation,
                         image_path, image_filename,
                         created_by, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
+                        guild_id,
                         next_num,
                         question_text,
                         choice_a,
@@ -299,35 +335,42 @@ class Database:
                 conn.execute("ROLLBACK;")
                 raise
 
-    def get_question_by_number(self, question_number: int) -> Optional[Question]:
-        """Return a question by its sequential question number, or None if not found."""
+    def get_question_by_number(self, guild_id: int, question_number: int) -> Optional[Question]:
+        """Return a question by its server and question number, or None if not found."""
         with closing(self._connect()) as conn:
             row = conn.execute(
-                "SELECT * FROM questions WHERE question_number = ?;", (question_number,)
+                "SELECT * FROM questions WHERE guild_id = ? AND question_number = ?;",
+                (guild_id, question_number),
             ).fetchone()
             return self._row_to_question(row) if row is not None else None
 
-    def get_question_status(self) -> tuple[int, int]:
-        """Return (current_question_num, total_questions)."""
+    def get_question_status(self, guild_id: int) -> tuple[int, int]:
+        """Return (current_question_num, total_questions) for a server."""
         with closing(self._connect()) as conn:
             state_row = conn.execute(
-                "SELECT value FROM bot_state WHERE key = 'current_question_num';"
+                "SELECT current_question_num FROM guild_state WHERE guild_id = ?;",
+                (guild_id,),
             ).fetchone()
-            current_num = int(state_row["value"]) if state_row is not None else 0
-            total_row = conn.execute("SELECT COUNT(*) AS cnt FROM questions;").fetchone()
+            current_num = int(state_row["current_question_num"]) if state_row is not None else 0
+            total_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM questions WHERE guild_id = ?;",
+                (guild_id,),
+            ).fetchone()
             total_questions = int(total_row["cnt"]) if total_row is not None else 0
             return current_num, total_questions
 
-    def create_next_qotd(
+    def create_qotd(
         self,
         *,
+        guild_id: int,
         channel_id: int,
         posted_by: int,
+        target_question_number: Optional[int] = None,
         now: Optional[datetime] = None,
-    ) -> Optional[QotdPost]:
-        """Advance current_question_num and create a qotd_posts record for the next question.
+    ) -> tuple[Optional[QotdPost], Optional[str]]:
+        """Create a qotd_posts record for the next unposted question or a specific question number.
 
-        Returns None if there is no next question available.
+        Returns (QotdPost, None) on success, or (None, error_message) if unavailable.
         """
         dt = now or local_now()
         ts = dt.isoformat()
@@ -336,44 +379,84 @@ class Database:
             conn.execute("BEGIN IMMEDIATE;")
             try:
                 state_row = conn.execute(
-                    "SELECT value FROM bot_state WHERE key = 'current_question_num';"
+                    "SELECT current_question_num FROM guild_state WHERE guild_id = ?;",
+                    (guild_id,),
                 ).fetchone()
-                current_num = int(state_row["value"]) if state_row is not None else 0
-                next_num = current_num + 1
+                current_num = int(state_row["current_question_num"]) if state_row is not None else 0
 
-                q_row = conn.execute(
-                    "SELECT * FROM questions WHERE question_number = ?;", (next_num,)
-                ).fetchone()
-                if q_row is None:
-                    conn.execute("ROLLBACK;")
-                    return None
+                if target_question_number is not None:
+                    q_row = conn.execute(
+                        "SELECT * FROM questions WHERE guild_id = ? AND question_number = ?;",
+                        (guild_id, target_question_number),
+                    ).fetchone()
+                    if q_row is None:
+                        conn.execute("ROLLBACK;")
+                        return None, f"Question #{target_question_number} was not found."
+
+                    existing_post = conn.execute(
+                        "SELECT 1 FROM qotd_posts WHERE guild_id = ? AND question_number = ?;",
+                        (guild_id, target_question_number),
+                    ).fetchone()
+                    if existing_post is not None:
+                        conn.execute("ROLLBACK;")
+                        return None, f"Question #{target_question_number} has already been posted as a QOTD."
+
+                    chosen_num = target_question_number
+                else:
+                    q_row = conn.execute(
+                        """
+                        SELECT q.*
+                        FROM questions q
+                        LEFT JOIN qotd_posts p
+                          ON p.guild_id = q.guild_id AND p.question_number = q.question_number
+                        WHERE q.guild_id = ? AND q.question_number > ? AND p.id IS NULL
+                        ORDER BY q.question_number ASC
+                        LIMIT 1;
+                        """,
+                        (guild_id, current_num),
+                    ).fetchone()
+                    if q_row is None:
+                        conn.execute("ROLLBACK;")
+                        return (
+                            None,
+                            "No more unposted questions available. Add a new question with /question first.",
+                        )
+                    chosen_num = int(q_row["question_number"])
 
                 cursor = conn.execute(
                     """
                     INSERT INTO qotd_posts (
-                        question_number, channel_id, message_id, posted_by, posted_at
-                    ) VALUES (?, ?, NULL, ?, ?);
+                        guild_id, question_number, channel_id, message_id, posted_by, posted_at
+                    ) VALUES (?, ?, ?, NULL, ?, ?);
                     """,
-                    (next_num, channel_id, posted_by, ts),
+                    (guild_id, chosen_num, channel_id, posted_by, ts),
                 )
                 qotd_id = int(cursor.lastrowid)
+                new_current = max(current_num, chosen_num)
                 conn.execute(
                     """
-                    INSERT INTO bot_state (key, value) VALUES ('current_question_num', ?)
-                    ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+                    INSERT INTO guild_state (guild_id, current_question_num)
+                    VALUES (?, ?)
+                    ON CONFLICT(guild_id) DO UPDATE SET
+                        current_question_num = excluded.current_question_num;
                     """,
-                    (str(next_num),),
+                    (guild_id, new_current),
                 )
                 conn.execute("COMMIT;")
                 question = self._row_to_question(q_row)
-                return QotdPost(
-                    id=qotd_id,
-                    question_number=next_num,
-                    channel_id=channel_id,
-                    message_id=None,
-                    posted_by=posted_by,
-                    posted_at=ts,
-                    question=question,
+                return (
+                    QotdPost(
+                        id=qotd_id,
+                        guild_id=guild_id,
+                        question_number=chosen_num,
+                        previous_question_num=current_num,
+                        channel_id=channel_id,
+                        message_id=None,
+                        posted_by=posted_by,
+                        posted_at=ts,
+                        question=question,
+                    ),
+                    None,
                 )
             except Exception:
                 conn.execute("ROLLBACK;")
@@ -392,23 +475,25 @@ class Database:
                 conn.execute("ROLLBACK;")
                 raise
 
-    def delete_qotd_post_and_revert(self, qotd_id: int) -> None:
+    def delete_qotd_post_and_revert(self, qotd_id: int, previous_question_num: int) -> None:
         """Revert a QOTD post if sending the Discord message failed."""
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
                 row = conn.execute(
-                    "SELECT question_number FROM qotd_posts WHERE id = ?;", (qotd_id,)
+                    "SELECT guild_id FROM qotd_posts WHERE id = ?;", (qotd_id,)
                 ).fetchone()
                 if row is not None:
-                    q_num = int(row["question_number"])
+                    guild_id = int(row["guild_id"])
                     conn.execute("DELETE FROM qotd_posts WHERE id = ?;", (qotd_id,))
                     conn.execute(
                         """
-                        UPDATE bot_state SET value = ?
-                        WHERE key = 'current_question_num' AND CAST(value AS INTEGER) = ?;
+                        INSERT INTO guild_state (guild_id, current_question_num)
+                        VALUES (?, ?)
+                        ON CONFLICT(guild_id) DO UPDATE SET
+                            current_question_num = excluded.current_question_num;
                         """,
-                        (str(max(0, q_num - 1)), q_num),
+                        (guild_id, previous_question_num),
                     )
                 conn.execute("COMMIT;")
             except Exception:
@@ -418,23 +503,21 @@ class Database:
     def _apply_consecutive_streak_bonus_in_tx(
         self,
         conn: sqlite3.Connection,
+        guild_id: int,
         user_id: int,
         answered_q_num: int,
         timestamp: str,
     ) -> tuple[int, int]:
-        """Check for 7 consecutive unconsumed QOTD answers containing answered_q_num.
-
-        Returns (streak_bonus_xp, current_unconsumed_streak_length).
-        """
+        """Check for 7 consecutive unconsumed QOTD answers containing answered_q_num in this server."""
         rows = conn.execute(
             """
             SELECT r.id AS response_id, p.question_number
             FROM qotd_responses r
             JOIN qotd_posts p ON p.id = r.qotd_id
-            WHERE r.user_id = ? AND r.streak_consumed = 0
+            WHERE r.guild_id = ? AND r.user_id = ? AND r.streak_consumed = 0
             ORDER BY p.question_number ASC;
             """,
-            (user_id,),
+            (guild_id, user_id),
         ).fetchall()
 
         num_to_response_id = {int(row["question_number"]): int(row["response_id"]) for row in rows}
@@ -459,7 +542,7 @@ class Database:
                 f"UPDATE qotd_responses SET streak_consumed = 1 WHERE id IN ({placeholders});",
                 consumed_ids,
             )
-            self._add_xp_in_tx(conn, user_id, QOTD_STREAK_XP, timestamp)
+            self._add_xp_in_tx(conn, guild_id, user_id, QOTD_STREAK_XP, timestamp)
             remaining = run_length - QOTD_STREAK_LENGTH
             return QOTD_STREAK_XP, remaining
 
@@ -489,9 +572,10 @@ class Database:
             try:
                 post_row = conn.execute(
                     """
-                    SELECT p.id AS qotd_id, p.question_number, q.correct_choice, q.explanation
+                    SELECT p.id AS qotd_id, p.guild_id, p.question_number, q.correct_choice, q.explanation
                     FROM qotd_posts p
-                    JOIN questions q ON q.question_number = p.question_number
+                    JOIN questions q
+                      ON q.guild_id = p.guild_id AND q.question_number = p.question_number
                     WHERE p.id = ?;
                     """,
                     (qotd_id,),
@@ -500,6 +584,7 @@ class Database:
                     conn.execute("ROLLBACK;")
                     return None
 
+                guild_id = int(post_row["guild_id"])
                 question_number = int(post_row["question_number"])
                 correct_choice = str(post_row["correct_choice"])
                 explanation = str(post_row["explanation"])
@@ -514,7 +599,8 @@ class Database:
                 ).fetchone()
                 if existing is not None:
                     user_row = conn.execute(
-                        "SELECT xp FROM users WHERE user_id = ?;", (user_id,)
+                        "SELECT xp FROM users WHERE guild_id = ? AND user_id = ?;",
+                        (guild_id, user_id),
                     ).fetchone()
                     total_xp = int(user_row["xp"]) if user_row is not None else 0
                     conn.execute("COMMIT;")
@@ -540,14 +626,14 @@ class Database:
                 conn.execute(
                     """
                     INSERT INTO qotd_responses (
-                        qotd_id, user_id, selected_choice, is_correct, xp_awarded, streak_consumed, answered_at
-                    ) VALUES (?, ?, ?, ?, ?, 0, ?);
+                        qotd_id, guild_id, user_id, selected_choice, is_correct, xp_awarded, streak_consumed, answered_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?);
                     """,
-                    (qotd_id, user_id, choice, int(is_correct), base_xp, ts),
+                    (qotd_id, guild_id, user_id, choice, int(is_correct), base_xp, ts),
                 )
-                total_xp = self._add_xp_in_tx(conn, user_id, base_xp, ts)
+                total_xp = self._add_xp_in_tx(conn, guild_id, user_id, base_xp, ts)
                 streak_bonus_xp, current_streak = self._apply_consecutive_streak_bonus_in_tx(
-                    conn, user_id, question_number, ts
+                    conn, guild_id, user_id, question_number, ts
                 )
                 total_xp += streak_bonus_xp
 
@@ -569,15 +655,19 @@ class Database:
                 conn.execute("ROLLBACK;")
                 raise
 
-    def get_leaderboard(self, requester_id: int, limit: int = 10) -> LeaderboardSnapshot:
-        """Return top `limit` users and the requester's entry if not inside the top list."""
+    def get_leaderboard(
+        self, guild_id: int, requester_id: int, limit: int = 10
+    ) -> LeaderboardSnapshot:
+        """Return top `limit` users for a server and the requester's entry if outside top `limit`."""
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 """
                 SELECT user_id, xp
                 FROM users
+                WHERE guild_id = ?
                 ORDER BY xp DESC, user_id ASC;
-                """
+                """,
+                (guild_id,),
             ).fetchall()
 
         ranked = [

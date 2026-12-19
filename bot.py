@@ -20,7 +20,7 @@ OPEN_ACCESS_GUILD_ID = 1550935598624145551
 
 IMAGES_DIR = Path("data/images")
 ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
-MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
 
 def has_admin_permission(interaction: discord.Interaction) -> bool:
@@ -76,27 +76,45 @@ def _build_question_file(question: Question) -> Optional[discord.File]:
     return discord.File(path, filename=question.image_filename)
 
 
-def _build_qotd_embed(question_number: int, date_str: str, question: Question) -> discord.Embed:
-    """Build the rich embed for a posted QOTD message."""
-    description = (
-        f"# QOTD #{question_number}\n"
-        f"> {date_str}\n\n"
+def _has_stored_image(question: Question) -> bool:
+    return bool(
+        question.image_path
+        and question.image_filename
+        and Path(question.image_path).is_file()
+    )
+
+
+def _build_qotd_embeds(
+    question_number: int, date_str: str, question: Question
+) -> list[discord.Embed]:
+    """Build rich embed(s) for a posted QOTD message, placing any image before the question."""
+    choices_block = (
         f"{question.question_text}\n\n"
         f"**A.** {question.choice_a}\n"
         f"**B.** {question.choice_b}\n"
         f"**C.** {question.choice_c}\n"
         f"**D.** {question.choice_d}"
     )
-    embed = discord.Embed(description=description, color=discord.Color.blurple())
-    if question.image_path and question.image_filename and Path(question.image_path).is_file():
-        embed.set_image(url=f"attachment://{question.image_filename}")
-    return embed
+    color = discord.Color.blurple()
+    if _has_stored_image(question):
+        header_embed = discord.Embed(
+            description=f"# QOTD #{question_number}\n> {date_str}",
+            color=color,
+        )
+        header_embed.set_image(url=f"attachment://{question.image_filename}")
+        body_embed = discord.Embed(description=choices_block, color=color)
+        return [header_embed, body_embed]
+
+    single_embed = discord.Embed(
+        description=f"# QOTD #{question_number}\n> {date_str}\n\n{choices_block}",
+        color=color,
+    )
+    return [single_embed]
 
 
-def _build_admin_question_embed(question: Question) -> discord.Embed:
-    """Build the ephemeral preview embed for /getquestion."""
-    description = (
-        f"# Question #{question.question_number}\n\n"
+def _build_admin_question_embeds(question: Question) -> list[discord.Embed]:
+    """Build ephemeral preview embed(s) for /getquestion, placing any image before the question."""
+    body_block = (
         f"{question.question_text}\n\n"
         f"**A.** {question.choice_a}\n"
         f"**B.** {question.choice_b}\n"
@@ -105,10 +123,21 @@ def _build_admin_question_embed(question: Question) -> discord.Embed:
         f"**Correct Answer:** {question.correct_choice}\n"
         f"**Explanation:** {question.explanation}"
     )
-    embed = discord.Embed(description=description, color=discord.Color.greyple())
-    if question.image_path and question.image_filename and Path(question.image_path).is_file():
-        embed.set_image(url=f"attachment://{question.image_filename}")
-    return embed
+    color = discord.Color.greyple()
+    if _has_stored_image(question):
+        header_embed = discord.Embed(
+            description=f"# Question #{question.question_number}",
+            color=color,
+        )
+        header_embed.set_image(url=f"attachment://{question.image_filename}")
+        body_embed = discord.Embed(description=body_block, color=color)
+        return [header_embed, body_embed]
+
+    single_embed = discord.Embed(
+        description=f"# Question #{question.question_number}\n\n{body_block}",
+        color=color,
+    )
+    return [single_embed]
 
 
 class QotdChoiceButton(
@@ -200,7 +229,7 @@ class QotdView(discord.ui.View):
 
 
 class MastermindBot(commands.Bot):
-    """Discord bot managing QOTD, XP, and leaderboard."""
+    """Discord bot managing per-server QOTD, XP, and leaderboard."""
 
     def __init__(self, db: Optional[Database] = None, guild_id: Optional[int] = None) -> None:
         intents = discord.Intents.default()
@@ -239,6 +268,7 @@ class MastermindBot(commands.Bot):
             raise error
 
         @self.tree.command(name="add", description="Add XP points to a user.")
+        @app_commands.guild_only()
         @admin_only()
         @app_commands.describe(
             user="User to add XP to",
@@ -249,13 +279,19 @@ class MastermindBot(commands.Bot):
             user: discord.User,
             points: app_commands.Range[int, 1, 1_000_000],
         ) -> None:
-            _, new_xp = self.db.adjust_xp(user.id, points)
+            if interaction.guild_id is None:
+                await interaction.response.send_message(
+                    "This command can only be used inside a server.", ephemeral=True
+                )
+                return
+            _, new_xp = self.db.adjust_xp(interaction.guild_id, user.id, points)
             await interaction.response.send_message(
                 f"Added {points} XP to {user.mention}. Total XP: {new_xp} XP.",
                 ephemeral=True,
             )
 
         @self.tree.command(name="remove", description="Remove XP points from a user.")
+        @app_commands.guild_only()
         @admin_only()
         @app_commands.describe(
             user="User to remove XP from",
@@ -266,14 +302,20 @@ class MastermindBot(commands.Bot):
             user: discord.User,
             points: app_commands.Range[int, 1, 1_000_000],
         ) -> None:
-            prev_xp, new_xp = self.db.adjust_xp(user.id, -points)
+            if interaction.guild_id is None:
+                await interaction.response.send_message(
+                    "This command can only be used inside a server.", ephemeral=True
+                )
+                return
+            prev_xp, new_xp = self.db.adjust_xp(interaction.guild_id, user.id, -points)
             removed = prev_xp - new_xp
             await interaction.response.send_message(
                 f"Removed {removed} XP from {user.mention}. Total XP: {new_xp} XP.",
                 ephemeral=True,
             )
 
-        @self.tree.command(name="question", description="Add a QOTD question to the database.")
+        @self.tree.command(name="question", description="Add a QOTD question to this server's database.")
+        @app_commands.guild_only()
         @admin_only()
         @app_commands.describe(
             question="The question text",
@@ -304,6 +346,12 @@ class MastermindBot(commands.Bot):
             explanation: app_commands.Range[str, 1, 1000],
             image: Optional[discord.Attachment] = None,
         ) -> None:
+            if interaction.guild_id is None:
+                await interaction.response.send_message(
+                    "This command can only be used inside a server.", ephemeral=True
+                )
+                return
+
             await interaction.response.defer(ephemeral=True)
 
             saved_path: Optional[str] = None
@@ -319,12 +367,27 @@ class MastermindBot(commands.Bot):
                     return
                 if image.size > MAX_IMAGE_BYTES:
                     await interaction.followup.send(
-                        "Image attachment is too large (maximum 20 MB).",
+                        "Image attachment is too large (maximum 10 MB).",
                         ephemeral=True,
                     )
                     return
 
-                data = await image.read()
+                try:
+                    data = await image.read()
+                except discord.HTTPException as exc:
+                    await interaction.followup.send(
+                        f"Failed to download image attachment: {exc}",
+                        ephemeral=True,
+                    )
+                    return
+
+                if len(data) > MAX_IMAGE_BYTES:
+                    await interaction.followup.send(
+                        "Image attachment is too large (maximum 10 MB).",
+                        ephemeral=True,
+                    )
+                    return
+
                 filename = f"{uuid.uuid4().hex}{ext}"
                 target = IMAGES_DIR / filename
                 target.write_bytes(data)
@@ -332,6 +395,7 @@ class MastermindBot(commands.Bot):
                 saved_filename = filename
 
             created = self.db.add_question(
+                guild_id=interaction.guild_id,
                 question_text=question,
                 choice_a=choice_a,
                 choice_b=choice_b,
@@ -343,7 +407,7 @@ class MastermindBot(commands.Bot):
                 image_path=saved_path,
                 image_filename=saved_filename,
             )
-            _, total = self.db.get_question_status()
+            _, total = self.db.get_question_status(interaction.guild_id)
             await interaction.followup.send(
                 f"Added Question #{created.question_number} (Total questions: {total}).",
                 ephemeral=True,
@@ -353,13 +417,20 @@ class MastermindBot(commands.Bot):
             name="getquestion",
             description="Display a stored question ephemerally for admin preview.",
         )
+        @app_commands.guild_only()
         @admin_only()
         @app_commands.describe(number="Question number to display")
         async def get_question_cmd(
             interaction: discord.Interaction,
             number: app_commands.Range[int, 1, 1_000_000],
         ) -> None:
-            question = self.db.get_question_by_number(number)
+            if interaction.guild_id is None:
+                await interaction.response.send_message(
+                    "This command can only be used inside a server.", ephemeral=True
+                )
+                return
+
+            question = self.db.get_question_by_number(interaction.guild_id, number)
             if question is None:
                 await interaction.response.send_message(
                     f"Question #{number} was not found.",
@@ -367,20 +438,27 @@ class MastermindBot(commands.Bot):
                 )
                 return
 
-            embed = _build_admin_question_embed(question)
+            embeds = _build_admin_question_embeds(question)
             file = _build_question_file(question)
             if file is not None:
-                await interaction.response.send_message(embed=embed, file=file, ephemeral=True)
+                await interaction.response.send_message(embeds=embeds, file=file, ephemeral=True)
             else:
-                await interaction.response.send_message(embed=embed, ephemeral=True)
+                await interaction.response.send_message(embeds=embeds, ephemeral=True)
 
         @self.tree.command(
             name="currentquestionnum",
             description="Show the current question number and total questions.",
         )
+        @app_commands.guild_only()
         @admin_only()
         async def current_question_num_cmd(interaction: discord.Interaction) -> None:
-            current_num, total = self.db.get_question_status()
+            if interaction.guild_id is None:
+                await interaction.response.send_message(
+                    "This command can only be used inside a server.", ephemeral=True
+                )
+                return
+
+            current_num, total = self.db.get_question_status(interaction.guild_id)
             await interaction.response.send_message(
                 f"Current question: {current_num}/{total}",
                 ephemeral=True,
@@ -388,10 +466,21 @@ class MastermindBot(commands.Bot):
 
         @self.tree.command(
             name="qotd",
-            description="Post the next Question of the Day in this channel.",
+            description="Post the next Question of the Day (or skip to a specific number) in this channel.",
         )
+        @app_commands.guild_only()
         @admin_only()
-        async def qotd_cmd(interaction: discord.Interaction) -> None:
+        @app_commands.describe(number="Optional question number to skip to")
+        async def qotd_cmd(
+            interaction: discord.Interaction,
+            number: Optional[app_commands.Range[int, 1, 1_000_000]] = None,
+        ) -> None:
+            if interaction.guild_id is None:
+                await interaction.response.send_message(
+                    "This command can only be used inside a server.", ephemeral=True
+                )
+                return
+
             channel = interaction.channel
             if channel is None or not isinstance(channel, discord.abc.Messageable):
                 await interaction.response.send_message(
@@ -402,31 +491,33 @@ class MastermindBot(commands.Bot):
 
             await interaction.response.defer(ephemeral=True)
             now = local_now()
-            post = self.db.create_next_qotd(
+            post, err_msg = self.db.create_qotd(
+                guild_id=interaction.guild_id,
                 channel_id=channel.id,
                 posted_by=interaction.user.id,
+                target_question_number=number,
                 now=now,
             )
             if post is None:
                 await interaction.followup.send(
-                    "No more questions available. Add a new question with /question first.",
+                    err_msg or "No question available.",
                     ephemeral=True,
                 )
                 return
 
             date_str = format_display_date(now)
-            embed = _build_qotd_embed(post.question_number, date_str, post.question)
+            embeds = _build_qotd_embeds(post.question_number, date_str, post.question)
             file = _build_question_file(post.question)
             view = QotdView(qotd_id=post.id)
 
             try:
                 if file is not None:
-                    await channel.send(embed=embed, file=file)
+                    await channel.send(embeds=embeds, file=file)
                 else:
-                    await channel.send(embed=embed)
+                    await channel.send(embeds=embeds)
                 choice_msg = await channel.send("Select an answer:", view=view)
             except (discord.Forbidden, discord.HTTPException) as exc:
-                self.db.delete_qotd_post_and_revert(post.id)
+                self.db.delete_qotd_post_and_revert(post.id, post.previous_question_num)
                 await interaction.followup.send(
                     f"Failed to post QOTD in this channel: {exc}",
                     ephemeral=True,
@@ -441,10 +532,21 @@ class MastermindBot(commands.Bot):
 
         @self.tree.command(
             name="leaderboard",
-            description="Show the top 10 XP leaderboard.",
+            description="Show the top 10 XP leaderboard for this server.",
         )
+        @app_commands.guild_only()
         async def leaderboard_cmd(interaction: discord.Interaction) -> None:
-            snapshot = self.db.get_leaderboard(requester_id=interaction.user.id, limit=10)
+            if interaction.guild_id is None:
+                await interaction.response.send_message(
+                    "This command can only be used inside a server.", ephemeral=True
+                )
+                return
+
+            snapshot = self.db.get_leaderboard(
+                guild_id=interaction.guild_id,
+                requester_id=interaction.user.id,
+                limit=10,
+            )
             if not snapshot.top_entries:
                 embed = discord.Embed(
                     title="XP Leaderboard",
