@@ -17,6 +17,7 @@ from db import Database, Question, format_display_date, local_now
 ALLOWED_ROLE_ID = 1557260044876390480
 ALLOWED_USER_ID = 845720492648300544
 OPEN_ACCESS_GUILD_ID = 1550935598624145551
+QOTD_PING_ROLE_ID = 1583945457179295844
 
 IMAGES_DIR = Path("data/images")
 ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
@@ -95,10 +96,11 @@ def _build_qotd_embeds(
         f"**C.** {question.choice_c}\n"
         f"**D.** {question.choice_d}"
     )
+    header_block = f"# QOTD #{question_number}\n> {date_str}\n<@&{QOTD_PING_ROLE_ID}>"
     color = discord.Color.blurple()
     if _has_stored_image(question):
         header_embed = discord.Embed(
-            description=f"# QOTD #{question_number}\n> {date_str}",
+            description=header_block,
             color=color,
         )
         header_embed.set_image(url=f"attachment://{question.image_filename}")
@@ -106,7 +108,7 @@ def _build_qotd_embeds(
         return [header_embed, body_embed]
 
     single_embed = discord.Embed(
-        description=f"# QOTD #{question_number}\n> {date_str}\n\n{choices_block}",
+        description=f"{header_block}\n\n{choices_block}",
         color=color,
     )
     return [single_embed]
@@ -513,7 +515,13 @@ class MastermindBot(commands.Bot):
                     await channel.send(embeds=embeds, file=file)
                 else:
                     await channel.send(embeds=embeds)
-                choice_msg = await channel.send("Select an answer:", view=view)
+                choice_msg = await channel.send(
+                    f"Select an answer: <@&{QOTD_PING_ROLE_ID}>",
+                    view=view,
+                    allowed_mentions=discord.AllowedMentions(
+                        roles=[discord.Object(id=QOTD_PING_ROLE_ID)]
+                    ),
+                )
             except (discord.Forbidden, discord.HTTPException) as exc:
                 self.db.delete_qotd_post_and_revert(post.id, post.previous_question_num)
                 await interaction.followup.send(
