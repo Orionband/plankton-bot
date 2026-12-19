@@ -83,15 +83,17 @@ class TestDatabaseAndBot(unittest.TestCase):
         self.assertEqual(post3.question_number, 3)
         self.assertEqual(self.db.get_question_status(self.guild_a), (3, 5))
 
-        # Cannot re-post question 3
-        dup_post, dup_err = self.db.create_qotd(
+        # Re-posting question 3 is allowed and creates a distinct QOTD post
+        repost3, repost_err = self.db.create_qotd(
             guild_id=self.guild_a,
             channel_id=999,
             posted_by=845720492648300544,
             target_question_number=3,
         )
-        self.assertIsNone(dup_post)
-        self.assertIn("already been posted", dup_err or "")
+        self.assertIsNone(repost_err)
+        assert repost3 is not None
+        self.assertNotEqual(repost3.id, post3.id)
+        self.assertEqual(repost3.question_number, 3)
 
         # Next automatic /qotd posts question 4
         post4, err4 = self.db.create_qotd(
@@ -152,46 +154,94 @@ class TestDatabaseAndBot(unittest.TestCase):
         assert res_wrong is not None
         self.assertFalse(res_wrong.already_answered)
         self.assertFalse(res_wrong.is_correct)
+        self.assertFalse(res_wrong.is_previous_qotd)
         self.assertEqual(res_wrong.xp_gained, 3)
         self.assertEqual(res_wrong.total_xp, 3)
 
-    def test_consecutive_seven_qotd_streak_bonus(self) -> None:
-        self._seed_questions(self.guild_a, 15)
-        posts = [
-            self.db.create_qotd(
-                guild_id=self.guild_a, channel_id=999, posted_by=845720492648300544
-            )[0]
-            for _ in range(15)
-        ]
+        # Post QOTD #2 so QOTD #1 becomes a previous QOTD
+        post2, _ = self.db.create_qotd(
+            guild_id=self.guild_a, channel_id=999, posted_by=845720492648300544
+        )
+        assert post2 is not None
 
-        # User 3001 answers QOTDs 1..6 (no bonus yet)
-        for post in posts[:6]:
+        # User 2003 can still answer previous QOTD #1, gets feedback, but 0 XP
+        res_prev = self.db.record_qotd_answer(
+            qotd_id=post1.id, user_id=2003, selected_choice="B"
+        )
+        assert res_prev is not None
+        self.assertFalse(res_prev.already_answered)
+        self.assertTrue(res_prev.is_previous_qotd)
+        self.assertTrue(res_prev.is_correct)
+        self.assertEqual(res_prev.xp_gained, 0)
+        self.assertEqual(res_prev.total_xp, 0)
+        self.assertEqual(self.db.get_user_xp(self.guild_a, 2003), 0)
+
+        # User 2003 still cannot answer QOTD #1 twice
+        res_prev_repeat = self.db.record_qotd_answer(
+            qotd_id=post1.id, user_id=2003, selected_choice="A"
+        )
+        assert res_prev_repeat is not None
+        self.assertTrue(res_prev_repeat.already_answered)
+
+    def test_consecutive_seven_qotd_streak_bonus(self) -> None:
+        self._seed_questions(self.guild_a, 12)
+        posts = []
+
+        # Post and answer QOTDs 1..6 sequentially (no bonus yet)
+        for idx in range(6):
+            post, _ = self.db.create_qotd(
+                guild_id=self.guild_a, channel_id=999, posted_by=845720492648300544
+            )
             assert post is not None
+            posts.append(post)
+
             res = self.db.record_qotd_answer(qotd_id=post.id, user_id=3001, selected_choice="A")
             assert res is not None
             self.assertEqual(res.streak_bonus_xp, 0)
 
-        # 7th consecutive QOTD awards +20 XP bonus
-        assert posts[6] is not None
-        res7 = self.db.record_qotd_answer(qotd_id=posts[6].id, user_id=3001, selected_choice="A")
-        assert res7 is not None
-        self.assertEqual(res7.streak_bonus_xp, 20)
-        self.assertEqual(res7.xp_gained, 23)
-        self.assertEqual(res7.total_xp, 7 * 3 + 20)
+            # User 3002 answers 1..3, skips 4, answers 5..6
+            if idx != 3:
+                res2 = self.db.record_qotd_answer(
+                    qotd_id=post.id, user_id=3002, selected_choice="A"
+                )
+                assert res2 is not None
+                self.assertEqual(res2.streak_bonus_xp, 0)
 
-        # User 3002 answers 1..3, skips 4, answers 5..10 (only 6 consecutive: 5..10 -> no bonus)
-        for idx in (0, 1, 2, 4, 5, 6, 7, 8, 9):
-            p = posts[idx]
-            assert p is not None
-            res = self.db.record_qotd_answer(qotd_id=p.id, user_id=3002, selected_choice="A")
-            assert res is not None
-            self.assertEqual(res.streak_bonus_xp, 0)
+        # 7th consecutive QOTD awards +20 XP bonus to user 3001 (not user 3002 who missed #4)
+        post7, _ = self.db.create_qotd(
+            guild_id=self.guild_a, channel_id=999, posted_by=845720492648300544
+        )
+        assert post7 is not None
+        posts.append(post7)
 
-        # Answering 11 makes 5..11 = 7 consecutive -> +20 XP bonus!
-        assert posts[10] is not None
-        res11 = self.db.record_qotd_answer(qotd_id=posts[10].id, user_id=3002, selected_choice="A")
-        assert res11 is not None
-        self.assertEqual(res11.streak_bonus_xp, 20)
+        res7_u1 = self.db.record_qotd_answer(qotd_id=post7.id, user_id=3001, selected_choice="A")
+        assert res7_u1 is not None
+        self.assertEqual(res7_u1.streak_bonus_xp, 20)
+        self.assertEqual(res7_u1.xp_gained, 23)
+        self.assertEqual(res7_u1.total_xp, 7 * 3 + 20)
+
+        res7_u2 = self.db.record_qotd_answer(qotd_id=post7.id, user_id=3002, selected_choice="A")
+        assert res7_u2 is not None
+        self.assertEqual(res7_u2.streak_bonus_xp, 0)
+
+        # User 3002 answering missed #4 late gives 0 XP and does not bridge 1..3 with 5..7
+        late4 = self.db.record_qotd_answer(qotd_id=posts[3].id, user_id=3002, selected_choice="A")
+        assert late4 is not None
+        self.assertTrue(late4.is_previous_qotd)
+        self.assertEqual(late4.xp_gained, 0)
+
+        # QOTDs 8..10 give user 3002 streak 4..6 (no bonus yet), then 11 gives 7 consecutive -> +20 XP
+        for idx in range(7, 11):
+            post, _ = self.db.create_qotd(
+                guild_id=self.guild_a, channel_id=999, posted_by=845720492648300544
+            )
+            assert post is not None
+            res2 = self.db.record_qotd_answer(qotd_id=post.id, user_id=3002, selected_choice="A")
+            assert res2 is not None
+            if idx < 10:
+                self.assertEqual(res2.streak_bonus_xp, 0)
+            else:
+                self.assertEqual(res2.streak_bonus_xp, 20)
 
     def test_leaderboard_top_10_and_outside_top_10_per_guild(self) -> None:
         for uid in range(1, 13):

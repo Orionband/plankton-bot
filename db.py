@@ -86,6 +86,7 @@ class AnswerResult:
     xp_gained: int
     total_xp: int
     current_streak: int
+    is_previous_qotd: bool = False
 
 
 @dataclass(frozen=True)
@@ -175,7 +176,6 @@ class Database:
                     message_id INTEGER,
                     posted_by INTEGER NOT NULL,
                     posted_at TEXT NOT NULL,
-                    UNIQUE(guild_id, question_number),
                     FOREIGN KEY (guild_id, question_number) REFERENCES questions(guild_id, question_number)
                 );
 
@@ -199,6 +199,48 @@ class Database:
                 );
                 """
             )
+
+            # Migrate existing qotd_posts if it still enforces UNIQUE(guild_id, question_number).
+            posts_sql_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'qotd_posts';"
+            ).fetchone()
+            posts_sql = (posts_sql_row["sql"] or "") if posts_sql_row is not None else ""
+            if "UNIQUE" in posts_sql.upper():
+                conn.execute("PRAGMA foreign_keys = OFF;")
+                conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    conn.execute(
+                        """
+                        CREATE TABLE qotd_posts_new (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            guild_id INTEGER NOT NULL,
+                            question_number INTEGER NOT NULL,
+                            channel_id INTEGER NOT NULL,
+                            message_id INTEGER,
+                            posted_by INTEGER NOT NULL,
+                            posted_at TEXT NOT NULL,
+                            FOREIGN KEY (guild_id, question_number) REFERENCES questions(guild_id, question_number)
+                        );
+                        """
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO qotd_posts_new (
+                            id, guild_id, question_number, channel_id, message_id, posted_by, posted_at
+                        )
+                        SELECT id, guild_id, question_number, channel_id, message_id, posted_by, posted_at
+                        FROM qotd_posts;
+                        """
+                    )
+                    conn.execute("DROP TABLE qotd_posts;")
+                    conn.execute("ALTER TABLE qotd_posts_new RENAME TO qotd_posts;")
+                    conn.execute("COMMIT;")
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                    conn.execute("PRAGMA foreign_keys = ON;")
+                    raise
+                conn.execute("PRAGMA foreign_keys = ON;")
 
     @staticmethod
     def _row_to_question(row: sqlite3.Row) -> Question:
@@ -393,14 +435,6 @@ class Database:
                         conn.execute("ROLLBACK;")
                         return None, f"Question #{target_question_number} was not found."
 
-                    existing_post = conn.execute(
-                        "SELECT 1 FROM qotd_posts WHERE guild_id = ? AND question_number = ?;",
-                        (guild_id, target_question_number),
-                    ).fetchone()
-                    if existing_post is not None:
-                        conn.execute("ROLLBACK;")
-                        return None, f"Question #{target_question_number} has already been posted as a QOTD."
-
                     chosen_num = target_question_number
                 else:
                     q_row = conn.execute(
@@ -505,37 +539,46 @@ class Database:
         conn: sqlite3.Connection,
         guild_id: int,
         user_id: int,
-        answered_q_num: int,
+        answered_qotd_id: int,
         timestamp: str,
     ) -> tuple[int, int]:
-        """Check for 7 consecutive unconsumed QOTD answers containing answered_q_num in this server."""
+        """Check for 7 consecutive unconsumed QOTD post answers containing answered_qotd_id."""
         rows = conn.execute(
             """
-            SELECT r.id AS response_id, p.question_number
+            WITH ordered_posts AS (
+                SELECT id, ROW_NUMBER() OVER (ORDER BY id ASC) AS post_seq
+                FROM qotd_posts
+                WHERE guild_id = ?
+            )
+            SELECT r.id AS response_id, r.qotd_id, op.post_seq
             FROM qotd_responses r
-            JOIN qotd_posts p ON p.id = r.qotd_id
+            JOIN ordered_posts op ON op.id = r.qotd_id
             WHERE r.guild_id = ? AND r.user_id = ? AND r.streak_consumed = 0
-            ORDER BY p.question_number ASC;
+            ORDER BY op.post_seq ASC;
             """,
-            (guild_id, user_id),
+            (guild_id, guild_id, user_id),
         ).fetchall()
 
-        num_to_response_id = {int(row["question_number"]): int(row["response_id"]) for row in rows}
-        if answered_q_num not in num_to_response_id:
+        seq_to_response_id = {int(row["post_seq"]): int(row["response_id"]) for row in rows}
+        answered_seq = next(
+            (int(row["post_seq"]) for row in rows if int(row["qotd_id"]) == answered_qotd_id),
+            None,
+        )
+        if answered_seq is None:
             return 0, 0
 
-        left = answered_q_num
-        while (left - 1) in num_to_response_id:
+        left = answered_seq
+        while (left - 1) in seq_to_response_id:
             left -= 1
 
-        right = answered_q_num
-        while (right + 1) in num_to_response_id:
+        right = answered_seq
+        while (right + 1) in seq_to_response_id:
             right += 1
 
         run_length = right - left + 1
         if run_length >= QOTD_STREAK_LENGTH:
             consumed_ids = [
-                num_to_response_id[q_num] for q_num in range(left, left + QOTD_STREAK_LENGTH)
+                seq_to_response_id[seq] for seq in range(left, left + QOTD_STREAK_LENGTH)
             ]
             placeholders = ",".join("?" for _ in consumed_ids)
             conn.execute(
@@ -619,6 +662,42 @@ class Database:
                     )
 
                 is_correct = choice == correct_choice
+                latest_row = conn.execute(
+                    "SELECT id FROM qotd_posts WHERE guild_id = ? ORDER BY id DESC LIMIT 1;",
+                    (guild_id,),
+                ).fetchone()
+                is_previous_qotd = latest_row is not None and int(latest_row["id"]) != qotd_id
+
+                if is_previous_qotd:
+                    conn.execute(
+                        """
+                        INSERT INTO qotd_responses (
+                            qotd_id, guild_id, user_id, selected_choice, is_correct, xp_awarded, streak_consumed, answered_at
+                        ) VALUES (?, ?, ?, ?, ?, 0, 1, ?);
+                        """,
+                        (qotd_id, guild_id, user_id, choice, int(is_correct), ts),
+                    )
+                    user_row = conn.execute(
+                        "SELECT xp FROM users WHERE guild_id = ? AND user_id = ?;",
+                        (guild_id, user_id),
+                    ).fetchone()
+                    total_xp = int(user_row["xp"]) if user_row is not None else 0
+                    conn.execute("COMMIT;")
+                    return AnswerResult(
+                        already_answered=False,
+                        selected_choice=choice,
+                        correct_choice=correct_choice,
+                        is_correct=is_correct,
+                        explanation=explanation,
+                        participation_xp=0,
+                        correct_xp=0,
+                        streak_bonus_xp=0,
+                        xp_gained=0,
+                        total_xp=total_xp,
+                        current_streak=0,
+                        is_previous_qotd=True,
+                    )
+
                 participation_xp = QOTD_PARTICIPATION_XP
                 correct_xp = QOTD_CORRECT_XP if is_correct else 0
                 base_xp = participation_xp + correct_xp
@@ -633,7 +712,7 @@ class Database:
                 )
                 total_xp = self._add_xp_in_tx(conn, guild_id, user_id, base_xp, ts)
                 streak_bonus_xp, current_streak = self._apply_consecutive_streak_bonus_in_tx(
-                    conn, guild_id, user_id, question_number, ts
+                    conn, guild_id, user_id, qotd_id, ts
                 )
                 total_xp += streak_bonus_xp
 
@@ -650,6 +729,7 @@ class Database:
                     xp_gained=base_xp + streak_bonus_xp,
                     total_xp=total_xp,
                     current_streak=current_streak,
+                    is_previous_qotd=False,
                 )
             except Exception:
                 conn.execute("ROLLBACK;")

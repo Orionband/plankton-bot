@@ -204,13 +204,15 @@ class QotdChoiceButton(
             else f"Incorrect. The correct answer was **{result.correct_choice}**."
         )
 
-        xp_parts = [f"QOTD completed: +{result.participation_xp} XP"]
-        if result.correct_xp > 0:
-            xp_parts.append(f"Correct answer: +{result.correct_xp} XP")
-        if result.streak_bonus_xp > 0:
-            xp_parts.append(f"7 consecutive QOTDs bonus: +{result.streak_bonus_xp} XP")
-
-        breakdown = "\n".join(xp_parts)
+        if result.is_previous_qotd:
+            breakdown = "Previous QOTD (no XP awarded)"
+        else:
+            xp_parts = [f"QOTD completed: +{result.participation_xp} XP"]
+            if result.correct_xp > 0:
+                xp_parts.append(f"Correct answer: +{result.correct_xp} XP")
+            if result.streak_bonus_xp > 0:
+                xp_parts.append(f"7 consecutive QOTDs bonus: +{result.streak_bonus_xp} XP")
+            breakdown = "\n".join(xp_parts)
         message = (
             f"**{status_line}**\n\n"
             f"**Explanation:** {result.explanation}\n\n"
