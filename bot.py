@@ -286,8 +286,7 @@ class MastermindBot(commands.Bot):
                 return
             _, new_xp = self.db.adjust_xp(interaction.guild_id, user.id, points)
             await interaction.response.send_message(
-                f"Added {points} XP to {user.mention}. Total XP: {new_xp} XP.",
-                ephemeral=True,
+                f"Added {points} XP to {user.mention}. Total XP: {new_xp} XP."
             )
 
         @self.tree.command(name="remove", description="Remove XP points from a user.")
@@ -310,8 +309,7 @@ class MastermindBot(commands.Bot):
             prev_xp, new_xp = self.db.adjust_xp(interaction.guild_id, user.id, -points)
             removed = prev_xp - new_xp
             await interaction.response.send_message(
-                f"Removed {removed} XP from {user.mention}. Total XP: {new_xp} XP.",
-                ephemeral=True,
+                f"Removed {removed} XP from {user.mention}. Total XP: {new_xp} XP."
             )
 
         @self.tree.command(name="question", description="Add a QOTD question to this server's database.")
@@ -415,7 +413,7 @@ class MastermindBot(commands.Bot):
 
         @self.tree.command(
             name="getquestion",
-            description="Display a stored question ephemerally for admin preview.",
+            description="Display a stored question.",
         )
         @app_commands.guild_only()
         @admin_only()
@@ -441,9 +439,9 @@ class MastermindBot(commands.Bot):
             embeds = _build_admin_question_embeds(question)
             file = _build_question_file(question)
             if file is not None:
-                await interaction.response.send_message(embeds=embeds, file=file, ephemeral=True)
+                await interaction.response.send_message(embeds=embeds, file=file)
             else:
-                await interaction.response.send_message(embeds=embeds, ephemeral=True)
+                await interaction.response.send_message(embeds=embeds)
 
         @self.tree.command(
             name="currentquestionnum",
