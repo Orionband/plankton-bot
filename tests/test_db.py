@@ -245,8 +245,7 @@ class TestDatabaseAndBot(unittest.TestCase):
         assert embeds_no_img[0].description is not None
         self.assertTrue(
             embeds_no_img[0].description.startswith(
-                f"# QOTD #1\n> December 19, 2026\n<@&{bot.QOTD_PING_ROLE_ID}>\n\n"
-                f"Guild {self.guild_a} Question 1?"
+                f"# QOTD #1\n> December 19, 2026\n\nGuild {self.guild_a} Question 1?"
             )
         )
 
@@ -268,10 +267,7 @@ class TestDatabaseAndBot(unittest.TestCase):
         )
         embeds_with_img = bot._build_qotd_embeds(2, "December 19, 2026", q_with_img)
         self.assertEqual(len(embeds_with_img), 2)
-        self.assertEqual(
-            embeds_with_img[0].description,
-            f"# QOTD #2\n> December 19, 2026\n<@&{bot.QOTD_PING_ROLE_ID}>",
-        )
+        self.assertEqual(embeds_with_img[0].description, "# QOTD #2\n> December 19, 2026")
         self.assertEqual(embeds_with_img[0].image.url, "attachment://sample.png")
         assert embeds_with_img[1].description is not None
         self.assertTrue(embeds_with_img[1].description.startswith("Image Question?"))

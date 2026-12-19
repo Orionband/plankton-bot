@@ -96,7 +96,7 @@ def _build_qotd_embeds(
         f"**C.** {question.choice_c}\n"
         f"**D.** {question.choice_d}"
     )
-    header_block = f"# QOTD #{question_number}\n> {date_str}\n<@&{QOTD_PING_ROLE_ID}>"
+    header_block = f"# QOTD #{question_number}\n> {date_str}"
     color = discord.Color.blurple()
     if _has_stored_image(question):
         header_embed = discord.Embed(
@@ -516,7 +516,7 @@ class MastermindBot(commands.Bot):
                 else:
                     await channel.send(embeds=embeds)
                 choice_msg = await channel.send(
-                    f"Select an answer: <@&{QOTD_PING_ROLE_ID}>",
+                    f"<@&{QOTD_PING_ROLE_ID}>\nSelect an answer:",
                     view=view,
                     allowed_mentions=discord.AllowedMentions(
                         roles=[discord.Object(id=QOTD_PING_ROLE_ID)]
