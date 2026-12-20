@@ -322,6 +322,62 @@ class TestDatabaseAndBot(unittest.TestCase):
         assert embeds_with_img[1].description is not None
         self.assertTrue(embeds_with_img[1].description.startswith("Image Question?"))
 
+    def test_delete_question_renumbers_and_cleans_up_image(self) -> None:
+        self._seed_questions(self.guild_a, 2)
+        img_file = Path(self.temp_dir.name) / "to_delete.png"
+        img_file.write_bytes(b"pngbytes")
+        q3 = self.db.add_question(
+            guild_id=self.guild_a,
+            question_text="Delete Me?",
+            choice_a="A",
+            choice_b="B",
+            choice_c="C",
+            choice_d="D",
+            correct_choice="A",
+            explanation="Exp",
+            created_by=845720492648300544,
+            image_path=str(img_file),
+            image_filename="to_delete.png",
+        )
+        self.assertEqual(q3.question_number, 3)
+        self._seed_questions(self.guild_a, 1)  # Becomes #4
+        self._seed_questions(self.guild_b, 1)
+
+        # Post #1 and #3 (skip #2)
+        p1, _ = self.db.create_qotd(
+            guild_id=self.guild_a, channel_id=999, posted_by=845720492648300544
+        )
+        p3, _ = self.db.create_qotd(
+            guild_id=self.guild_a,
+            channel_id=999,
+            posted_by=845720492648300544,
+            target_question_number=3,
+        )
+        assert p1 is not None and p3 is not None
+        self.db.record_qotd_answer(qotd_id=p3.id, user_id=5001, selected_choice="A")
+
+        # Delete #3 (which had image + post + response)
+        res = self.db.delete_question(self.guild_a, 3)
+        self.assertIsNotNone(res)
+        assert res is not None
+        deleted_q, new_total = res
+        self.assertEqual(deleted_q.question_number, 3)
+        self.assertEqual(new_total, 3)
+        self.assertFalse(img_file.exists())
+
+        # Former #4 shifted to #3; current_question_num shifted 3 -> 2
+        shifted = self.db.get_question_by_number(self.guild_a, 3)
+        assert shifted is not None
+        self.assertEqual(shifted.question_text, f"Guild {self.guild_a} Question 1?")
+        self.assertEqual(self.db.get_question_status(self.guild_a), (2, 3))
+
+        # Deleted QOTD post #3 is gone; guild_b untouched
+        self.assertIsNone(
+            self.db.record_qotd_answer(qotd_id=p3.id, user_id=5002, selected_choice="A")
+        )
+        self.assertEqual(self.db.get_question_status(self.guild_b), (0, 1))
+        self.assertIsNone(self.db.delete_question(self.guild_a, 99))
+
 
 if __name__ == "__main__":
     unittest.main()

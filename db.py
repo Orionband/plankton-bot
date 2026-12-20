@@ -386,6 +386,98 @@ class Database:
             ).fetchone()
             return self._row_to_question(row) if row is not None else None
 
+    def delete_question(
+        self, guild_id: int, question_number: int
+    ) -> Optional[tuple[Question, int]]:
+        """Delete a question by number, renumber later questions, and return (deleted, total)."""
+        with closing(self._connect()) as conn:
+            conn.execute("PRAGMA foreign_keys = OFF;")
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                q_row = conn.execute(
+                    "SELECT * FROM questions WHERE guild_id = ? AND question_number = ?;",
+                    (guild_id, question_number),
+                ).fetchone()
+                if q_row is None:
+                    conn.execute("ROLLBACK;")
+                    return None
+
+                deleted = self._row_to_question(q_row)
+
+                post_rows = conn.execute(
+                    "SELECT id FROM qotd_posts WHERE guild_id = ? AND question_number = ?;",
+                    (guild_id, question_number),
+                ).fetchall()
+                post_ids = [int(r["id"]) for r in post_rows]
+                if post_ids:
+                    placeholders = ",".join("?" for _ in post_ids)
+                    conn.execute(
+                        f"DELETE FROM qotd_responses WHERE qotd_id IN ({placeholders});",
+                        post_ids,
+                    )
+                    conn.execute(
+                        f"DELETE FROM qotd_posts WHERE id IN ({placeholders});",
+                        post_ids,
+                    )
+
+                conn.execute(
+                    "DELETE FROM questions WHERE guild_id = ? AND question_number = ?;",
+                    (guild_id, question_number),
+                )
+
+                later_rows = conn.execute(
+                    """
+                    SELECT id, question_number
+                    FROM questions
+                    WHERE guild_id = ? AND question_number > ?
+                    ORDER BY question_number ASC;
+                    """,
+                    (guild_id, question_number),
+                ).fetchall()
+                for row in later_rows:
+                    conn.execute(
+                        "UPDATE questions SET question_number = ? WHERE id = ?;",
+                        (int(row["question_number"]) - 1, int(row["id"])),
+                    )
+
+                conn.execute(
+                    """
+                    UPDATE qotd_posts
+                    SET question_number = question_number - 1
+                    WHERE guild_id = ? AND question_number > ?;
+                    """,
+                    (guild_id, question_number),
+                )
+
+                state_row = conn.execute(
+                    "SELECT current_question_num FROM guild_state WHERE guild_id = ?;",
+                    (guild_id,),
+                ).fetchone()
+                if state_row is not None:
+                    current_num = int(state_row["current_question_num"])
+                    if current_num >= question_number:
+                        conn.execute(
+                            "UPDATE guild_state SET current_question_num = ? WHERE guild_id = ?;",
+                            (max(0, current_num - 1), guild_id),
+                        )
+
+                total_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM questions WHERE guild_id = ?;",
+                    (guild_id,),
+                ).fetchone()
+                new_total = int(total_row["cnt"]) if total_row is not None else 0
+                conn.execute("COMMIT;")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                conn.execute("PRAGMA foreign_keys = ON;")
+
+        if deleted.image_path:
+            Path(deleted.image_path).unlink(missing_ok=True)
+        return deleted, new_total
+
     def get_question_status(self, guild_id: int) -> tuple[int, int]:
         """Return (current_question_num, total_questions) for a server."""
         with closing(self._connect()) as conn:

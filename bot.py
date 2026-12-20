@@ -448,6 +448,37 @@ class MastermindBot(commands.Bot):
                 await interaction.response.send_message(embeds=embeds)
 
         @self.tree.command(
+            name="deletequestion",
+            description="Delete a question by its question number.",
+        )
+        @app_commands.guild_only()
+        @admin_only()
+        @app_commands.describe(number="Question number to delete")
+        async def delete_question_cmd(
+            interaction: discord.Interaction,
+            number: app_commands.Range[int, 1, 1_000_000],
+        ) -> None:
+            if interaction.guild_id is None:
+                await interaction.response.send_message(
+                    "This command can only be used inside a server.", ephemeral=True
+                )
+                return
+
+            deleted_result = self.db.delete_question(interaction.guild_id, number)
+            if deleted_result is None:
+                await interaction.response.send_message(
+                    f"Question #{number} was not found.",
+                    ephemeral=True,
+                )
+                return
+
+            _, total = deleted_result
+            await interaction.response.send_message(
+                f"Deleted Question #{number} (Total questions: {total}).",
+                ephemeral=True,
+            )
+
+        @self.tree.command(
             name="currentquestionnum",
             description="Show the current question number and total questions.",
         )
