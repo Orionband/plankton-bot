@@ -378,6 +378,35 @@ class TestDatabaseAndBot(unittest.TestCase):
         self.assertEqual(self.db.get_question_status(self.guild_b), (0, 1))
         self.assertIsNone(self.db.delete_question(self.guild_a, 99))
 
+    def test_leaderboard_pagination_and_checkxp(self) -> None:
+        for uid in range(1, 24):
+            self.db.adjust_xp(self.guild_a, uid, uid * 5)
+
+        # 23 users -> 3 pages (10, 10, 3)
+        page1 = self.db.get_leaderboard_page(self.guild_a, requester_id=2, page=1, page_size=10)
+        self.assertEqual((page1.page, page1.total_pages, page1.total_users), (1, 3, 23))
+        self.assertEqual([e.rank for e in page1.entries], list(range(1, 11)))
+        self.assertIsNotNone(page1.requester_entry)
+        embed1 = bot._build_leaderboard_embed(page1, viewer_id=2)
+        assert embed1.description is not None
+        self.assertIn("\n...\n**22. <@2> - 10 XP**", embed1.description)
+        self.assertEqual(embed1.footer.text, "Page 1/3 | Total ranked: 23")
+
+        # Page 3 includes user 2 (rank 22) bolded directly in list, no '...'
+        page3 = self.db.get_leaderboard_page(self.guild_a, requester_id=2, page=99, page_size=10)
+        self.assertEqual(page3.page, 3)
+        self.assertEqual([e.rank for e in page3.entries], [21, 22, 23])
+        self.assertIsNone(page3.requester_entry)
+        embed3 = bot._build_leaderboard_embed(page3, viewer_id=2)
+        assert embed3.description is not None
+        self.assertIn("**22. <@2> - 10 XP**", embed3.description)
+        self.assertNotIn("...", embed3.description)
+
+        # get_user_rank for ranked, unranked, and separate guild
+        self.assertEqual(self.db.get_user_rank(self.guild_a, 23), (1, 115, 23))
+        self.assertEqual(self.db.get_user_rank(self.guild_a, 9999), (24, 0, 23))
+        self.assertEqual(self.db.get_user_rank(self.guild_b, 23), (1, 0, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

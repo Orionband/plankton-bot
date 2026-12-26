@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
@@ -103,6 +104,17 @@ class LeaderboardSnapshot:
     """Top 10 leaderboard entries plus the requesting user's entry if outside top 10."""
 
     top_entries: list[LeaderboardEntry]
+    requester_entry: Optional[LeaderboardEntry]
+
+
+@dataclass(frozen=True)
+class LeaderboardPage:
+    """Paginated leaderboard slice plus requester rank summary."""
+
+    entries: list[LeaderboardEntry]
+    page: int
+    total_pages: int
+    total_users: int
     requester_entry: Optional[LeaderboardEntry]
 
 
@@ -827,10 +839,8 @@ class Database:
                 conn.execute("ROLLBACK;")
                 raise
 
-    def get_leaderboard(
-        self, guild_id: int, requester_id: int, limit: int = 10
-    ) -> LeaderboardSnapshot:
-        """Return top `limit` users for a server and the requester's entry if outside top `limit`."""
+    def _get_ranked_entries(self, guild_id: int) -> list[LeaderboardEntry]:
+        """Return all ranked users for a server ordered by XP descending."""
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 """
@@ -842,19 +852,55 @@ class Database:
                 (guild_id,),
             ).fetchall()
 
-        ranked = [
+        return [
             LeaderboardEntry(rank=idx + 1, user_id=int(row["user_id"]), xp=int(row["xp"]))
             for idx, row in enumerate(rows)
         ]
-        top_entries = ranked[:limit]
-        in_top = any(entry.user_id == requester_id for entry in top_entries)
 
-        if in_top:
+    def get_user_rank(self, guild_id: int, user_id: int) -> tuple[int, int, int]:
+        """Return (rank, xp, total_ranked_users) for a user in a server."""
+        ranked = self._get_ranked_entries(guild_id)
+        for entry in ranked:
+            if entry.user_id == user_id:
+                return entry.rank, entry.xp, len(ranked)
+        return len(ranked) + 1, 0, len(ranked)
+
+    def get_leaderboard_page(
+        self, guild_id: int, requester_id: int, page: int = 1, page_size: int = 10
+    ) -> LeaderboardPage:
+        """Return one page of the server leaderboard plus requester entry if not on that page."""
+        ranked = self._get_ranked_entries(guild_id)
+        total_users = len(ranked)
+        total_pages = max(1, math.ceil(total_users / page_size))
+        clamped_page = max(1, min(page, total_pages))
+
+        start = (clamped_page - 1) * page_size
+        entries = ranked[start : start + page_size]
+        in_page = any(entry.user_id == requester_id for entry in entries)
+
+        if in_page or total_users == 0:
             requester_entry = None
         else:
             requester_entry = next(
                 (entry for entry in ranked if entry.user_id == requester_id),
-                LeaderboardEntry(rank=len(ranked) + 1, user_id=requester_id, xp=0),
+                LeaderboardEntry(rank=total_users + 1, user_id=requester_id, xp=0),
             )
 
-        return LeaderboardSnapshot(top_entries=top_entries, requester_entry=requester_entry)
+        return LeaderboardPage(
+            entries=entries,
+            page=clamped_page,
+            total_pages=total_pages,
+            total_users=total_users,
+            requester_entry=requester_entry,
+        )
+
+    def get_leaderboard(
+        self, guild_id: int, requester_id: int, limit: int = 10
+    ) -> LeaderboardSnapshot:
+        """Return top `limit` users for a server and the requester's entry if outside top `limit`."""
+        page_data = self.get_leaderboard_page(
+            guild_id=guild_id, requester_id=requester_id, page=1, page_size=limit
+        )
+        return LeaderboardSnapshot(
+            top_entries=page_data.entries, requester_entry=page_data.requester_entry
+        )

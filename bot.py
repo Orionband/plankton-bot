@@ -12,7 +12,7 @@ from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 
-from db import Database, Question, format_display_date, local_now
+from db import Database, LeaderboardPage, Question, format_display_date, local_now
 
 ALLOWED_ROLE_ID = 1557260044876390480
 ALLOWED_USER_ID = 845720492648300544
@@ -232,6 +232,107 @@ class QotdView(discord.ui.View):
             self.add_item(QotdChoiceButton(qotd_id=qotd_id, choice=letter))
 
 
+def _build_leaderboard_embed(page_data: LeaderboardPage, viewer_id: int) -> discord.Embed:
+    """Build the rich embed for one page of the XP leaderboard."""
+    if not page_data.entries:
+        return discord.Embed(
+            title="XP Leaderboard",
+            description="No XP has been recorded yet.",
+            color=discord.Color.gold(),
+        )
+
+    lines: list[str] = []
+    for entry in page_data.entries:
+        line = f"{entry.rank}. <@{entry.user_id}> - {entry.xp} XP"
+        if entry.user_id == viewer_id:
+            line = f"**{line}**"
+        lines.append(line)
+
+    if page_data.page == 1 and page_data.requester_entry is not None:
+        req = page_data.requester_entry
+        lines.append("...")
+        lines.append(f"**{req.rank}. <@{req.user_id}> - {req.xp} XP**")
+
+    footer_text = f"Page {page_data.page}/{page_data.total_pages} | Total ranked: {page_data.total_users}"
+    if page_data.page > 1 and page_data.requester_entry is not None:
+        req = page_data.requester_entry
+        footer_text += f" | Your rank: #{req.rank} ({req.xp} XP)"
+
+    embed = discord.Embed(
+        title="XP Leaderboard",
+        description="\n".join(lines),
+        color=discord.Color.gold(),
+    )
+    embed.set_footer(text=footer_text)
+    return embed
+
+
+class LeaderboardNavButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"lb:(?P<direction>prev|next):(?P<target_page>\d+)",
+):
+    """Persistent pagination button (< or >) for scrolling the XP leaderboard."""
+
+    def __init__(self, direction: str, target_page: int, disabled: bool = False) -> None:
+        label = "<" if direction == "prev" else ">"
+        super().__init__(
+            discord.ui.Button(
+                label=label,
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"lb:{direction}:{target_page}",
+                disabled=disabled,
+            )
+        )
+        self.direction = direction
+        self.target_page = target_page
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Item,
+        match: re.Match[str],
+        /,
+    ) -> LeaderboardNavButton:
+        direction = match.group("direction")
+        target_page = int(match.group("target_page"))
+        disabled = isinstance(item, discord.ui.Button) and item.disabled
+        return cls(direction=direction, target_page=target_page, disabled=disabled)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        client = interaction.client
+        if not isinstance(client, MastermindBot) or interaction.guild_id is None:
+            await interaction.response.send_message(
+                "Leaderboard navigation is only available inside a server.", ephemeral=True
+            )
+            return
+
+        page_data = client.db.get_leaderboard_page(
+            guild_id=interaction.guild_id,
+            requester_id=interaction.user.id,
+            page=self.target_page,
+            page_size=10,
+        )
+        embed = _build_leaderboard_embed(page_data, viewer_id=interaction.user.id)
+        view = LeaderboardView(page=page_data.page, total_pages=page_data.total_pages)
+        await interaction.response.edit_message(embed=embed, view=view)
+
+
+class LeaderboardView(discord.ui.View):
+    """Persistent view with left (<) and right (>) leaderboard pagination buttons."""
+
+    def __init__(self, page: int, total_pages: int) -> None:
+        super().__init__(timeout=None)
+        prev_page = max(1, page - 1)
+        next_page = min(total_pages, page + 1)
+        self.add_item(
+            LeaderboardNavButton("prev", prev_page, disabled=page <= 1)
+        )
+        self.add_item(
+            LeaderboardNavButton("next", next_page, disabled=page >= total_pages)
+        )
+
+
 class MastermindBot(commands.Bot):
     """Discord bot managing per-server QOTD, XP, and leaderboard."""
 
@@ -244,7 +345,7 @@ class MastermindBot(commands.Bot):
         self._register_commands()
 
     async def setup_hook(self) -> None:
-        self.add_dynamic_items(QotdChoiceButton)
+        self.add_dynamic_items(QotdChoiceButton, LeaderboardNavButton)
 
         if self.guild_id is not None:
             guild = discord.Object(id=self.guild_id)
@@ -571,7 +672,7 @@ class MastermindBot(commands.Bot):
 
         @self.tree.command(
             name="leaderboard",
-            description="Show the top 10 XP leaderboard for this server.",
+            description="Show the XP leaderboard for this server with page navigation.",
         )
         @app_commands.guild_only()
         async def leaderboard_cmd(interaction: discord.Interaction) -> None:
@@ -581,36 +682,47 @@ class MastermindBot(commands.Bot):
                 )
                 return
 
-            snapshot = self.db.get_leaderboard(
+            page_data = self.db.get_leaderboard_page(
                 guild_id=interaction.guild_id,
                 requester_id=interaction.user.id,
-                limit=10,
+                page=1,
+                page_size=10,
             )
-            if not snapshot.top_entries:
-                embed = discord.Embed(
-                    title="XP Leaderboard",
-                    description="No XP has been recorded yet.",
-                    color=discord.Color.gold(),
-                )
+            embed = _build_leaderboard_embed(page_data, viewer_id=interaction.user.id)
+            if not page_data.entries:
                 await interaction.response.send_message(embed=embed)
                 return
 
-            lines: list[str] = []
-            for entry in snapshot.top_entries:
-                line = f"{entry.rank}. <@{entry.user_id}> - {entry.xp} XP"
-                if entry.user_id == interaction.user.id:
-                    line = f"**{line}**"
-                lines.append(line)
+            view = LeaderboardView(page=page_data.page, total_pages=page_data.total_pages)
+            await interaction.response.send_message(embed=embed, view=view)
 
-            if snapshot.requester_entry is not None:
-                req = snapshot.requester_entry
-                lines.append("...")
-                lines.append(f"**{req.rank}. <@{req.user_id}> - {req.xp} XP**")
+        @self.tree.command(
+            name="checkxp",
+            description="Check a user's XP and rank in this server.",
+        )
+        @app_commands.guild_only()
+        @app_commands.describe(user="User to check (defaults to you)")
+        async def check_xp_cmd(
+            interaction: discord.Interaction,
+            user: Optional[discord.User] = None,
+        ) -> None:
+            if interaction.guild_id is None:
+                await interaction.response.send_message(
+                    "This command can only be used inside a server.", ephemeral=True
+                )
+                return
+
+            target = user or interaction.user
+            rank, xp, total_ranked = self.db.get_user_rank(interaction.guild_id, target.id)
+            if total_ranked == 0 or rank > total_ranked:
+                desc = f"<@{target.id}> has **0 XP** (unranked)."
+            else:
+                desc = f"<@{target.id}> is **Rank #{rank}** of {total_ranked} with **{xp} XP**."
 
             embed = discord.Embed(
-                title="XP Leaderboard",
-                description="\n".join(lines),
-                color=discord.Color.gold(),
+                title="XP Lookup",
+                description=desc,
+                color=discord.Color.blurple(),
             )
             await interaction.response.send_message(embed=embed)
 
